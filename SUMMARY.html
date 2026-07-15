@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flaky Network — design summary</title>
+<style>
+  :root{ --bg:#fff; --fg:#1c1c1c; --muted:#606672; --line:#e3e5ea; --code:#f2f3f5; --accent:#2f6fed; --ok:#0e9f6e; }
+  @media (prefers-color-scheme:dark){
+    :root{ --bg:#101215; --fg:#e7e9ec; --muted:#989ea9; --line:#262a30; --code:#171a1f; --accent:#6ea0ff; --ok:#42d09b; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:16px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;}
+  .wrap{max-width:800px;margin:0 auto;padding:44px 22px 72px}
+  h1{font-size:27px;margin:0 0 4px}
+  h2{font-size:19px;margin:34px 0 10px}
+  p{margin:12px 0}
+  .muted{color:var(--muted)}
+  code{background:var(--code);padding:1px 5px;border-radius:4px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px}
+  pre{background:var(--code);padding:13px 15px;border-radius:8px;overflow-x:auto;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.5}
+  table{border-collapse:collapse;width:100%;margin:14px 0;font-size:14.5px}
+  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left}
+  th{background:var(--code)}
+  .ok{color:var(--ok);font-weight:600}
+  .fig{overflow-x:auto;margin:16px 0}
+  ul{margin:12px 0;padding-left:20px} li{margin:5px 0}
+  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h2 class="sr-only">Design summary of a UDP sender and receiver that use interleaved XOR forward error correction to survive a lossy relay.</h2>
+
+<h1>Flaky Network — how my sender and receiver work</h1>
+<p class="muted">A UDP sender/receiver that carries one 160-byte frame every 20 ms
+across a lossy, jittery relay and gets it to the far end before a fixed deadline,
+without a resend and inside a 2x byte budget.</p>
+
+<h2>The problem in one line</h2>
+<p>The relay drops, delays, reorders and duplicates packets. A frame counts only
+if the right bytes reach the player before <code>t0 + DELAY_MS + i*20ms</code>.
+I have to beat that while keeping added delay and bandwidth low. The whole thing
+is a tradeoff between how much redundancy I send and how long I make the player
+wait.</p>
+
+<h2>How a frame flows</h2>
+<div class="fig">
+<svg viewBox="0 0 780 150" width="780" role="img" aria-label="source to sender to relay to receiver to player, all UDP on localhost">
+  <style>
+    .b{fill:var(--code);stroke:var(--line);stroke-width:1.5}
+    .mine{stroke:var(--accent);stroke-width:2}
+    .t{fill:var(--fg);font:600 13px sans-serif}
+    .p{fill:var(--muted);font:11px ui-monospace,monospace}
+    .fl{stroke:var(--accent);stroke-width:2;fill:none}
+  </style>
+  <defs><marker id="a" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+    <path d="M0,0 L6,3 L0,6 Z" fill="var(--accent)"/></marker></defs>
+  <rect class="b" x="8"   y="46" width="120" height="46" rx="8"/><text class="t" x="68"  y="73" text-anchor="middle">source</text>
+  <rect class="b mine" x="172" y="46" width="120" height="46" rx="8"/><text class="t" x="232" y="73" text-anchor="middle">my sender</text>
+  <rect class="b" x="336" y="46" width="100" height="46" rx="8"/><text class="t" x="386" y="73" text-anchor="middle">relay</text>
+  <rect class="b mine" x="480" y="46" width="130" height="46" rx="8"/><text class="t" x="545" y="73" text-anchor="middle">my receiver</text>
+  <rect class="b" x="654" y="46" width="118" height="46" rx="8"/><text class="t" x="713" y="73" text-anchor="middle">player</text>
+  <path class="fl" d="M128,69 L170,69" marker-end="url(#a)"/><text class="p" x="149" y="40" text-anchor="middle">47010</text>
+  <path class="fl" d="M292,69 L334,69" marker-end="url(#a)"/><text class="p" x="313" y="40" text-anchor="middle">47001</text>
+  <path class="fl" d="M436,69 L478,69" marker-end="url(#a)"/><text class="p" x="457" y="40" text-anchor="middle">47002</text>
+  <path class="fl" d="M610,69 L652,69" marker-end="url(#a)"/><text class="p" x="631" y="40" text-anchor="middle">47020</text>
+  <text class="p" x="8" y="126">Blue boxes are the two programs I wrote. Feedback lane (47003/47004) exists but I don't use it.</text>
+</svg>
+</div>
+<p>The harness legs (47010 in, 47020 out) are a fixed format: 4-byte big-endian
+sequence number + 160-byte payload. Between my sender and receiver the format is
+mine to choose.</p>
+
+<h2>Two decisions that shaped everything</h2>
+<p><b>The receiver doesn't buffer.</b> The player records the first time each
+frame arrives and checks it against the deadline, so the best thing I can do is
+push every correct frame out the moment I have it. A jitter buffer on my side
+would just add delay for no reason. Effectively the player's <code>DELAY_MS</code>
+is the buffer, and I'm racing it.</p>
+<p><b>I fix losses with parity, not resends.</b> Asking for a frame again means a
+request out and a reply back, both across the same hostile relay, which usually
+blows the deadline. So instead the sender spends its byte budget sending spare
+data ahead of time.</p>
+
+<h2>The parity scheme</h2>
+<p>The sender forwards each frame once as a DATA packet, and for every two frames
+it sends one PARITY packet holding the XOR of those two payloads. If one of the
+two frames goes missing but the parity and the other one arrive, the receiver
+gets it back with <code>lost = parity XOR other</code>.</p>
+<p>Why two frames and not more: I tried one parity per four first, and rebuilt
+frames kept arriving late, because the parity can't be sent until the last frame
+of its group exists. Smaller group, less waiting. One parity per two is also the
+most I can afford: a parity for <em>every</em> frame would be 160 + 160 bytes =
+2.0x with no room for headers, so it can't fit under the cap. Grouping is forced.</p>
+<p>One more thing: real losses come in bursts, and if a parity just covered two
+neighbours, one burst would take out both and I'd recover nothing. So the two
+frames in a group are spaced 2 apart. A burst of two in a row then falls into
+two separate groups, each with a single hole I can still fix.</p>
+
+<h2>Wire format</h2>
+<table>
+<tr><th>packet</th><th>bytes</th><th>layout</th></tr>
+<tr><td>DATA</td><td>165</td><td><code>0x00 seq[4] payload[160]</code></td></tr>
+<tr><td>PARITY</td><td>167</td><td><code>0x01 base[4] k[1] stride[1] xor[160]</code></td></tr>
+</table>
+<p>Sequence numbers stay big-endian on the wire (<code>htonl</code>/<code>ntohl</code>).
+The parity packet carries its own group size and stride so the receiver doesn't
+need a hard-coded constant to match the sender.</p>
+
+<h2>Inside the code</h2>
+<p><b>sender.c</b> blocks on <code>recvfrom</code>, and since the source feeds it
+on a 20 ms clock that loop <em>is</em> the timing. It sends the DATA out
+immediately, XORs the payload into one of D running accumulators (one per
+interleave lane), and emits that lane's parity once it has collected K frames.</p>
+<p><b>receiver.c</b> keeps one flat array indexed by sequence number, so
+reordering and duplicates sort themselves out (I just take the first copy of
+each). On a data packet it stores and forwards, then retries recovery on any
+nearby parity in case that frame was the missing piece. On a parity packet it
+stores it and tries to recover. Recovery walks the group's strided members, and
+if exactly one is missing it's the XOR of the parity and the rest. Buffers are
+sized once from <code>DURATION_S</code>, so nothing allocates in the hot path.</p>
+
+<h2>Picking the delay</h2>
+<p>Two things set the floor. A frame that's never lost still needs the delay to
+cover the network transit, which reaches ~80 ms on the harder profile. And a
+rebuilt frame arrives about <code>(K-1)*D*20 ms</code> plus a relay hop later,
+roughly 40 ms more with K=2, D=2. I measured D=3 actually breaking the moderate
+profile because that extra recovery lag pushed frames past the deadline, so D=2
+is the balance. I settled on <b>120 ms</b>: it clears both practice profiles with
+margin, and I'd rather give up ~20 ms than risk an invalid run, which scores
+nothing.</p>
+
+<h2>Results</h2>
+<table>
+<tr><th>profile</th><th>delay</th><th>miss (cap 1%)</th><th>overhead (cap 2x)</th><th></th></tr>
+<tr><td>A_mild</td><td>120</td><td>0.07%</td><td>1.55x</td><td class="ok">VALID</td></tr>
+<tr><td>B_moderate</td><td>120</td><td>0.60%</td><td>1.55x</td><td class="ok">VALID</td></tr>
+</table>
+
+<h2>Where it falls over</h2>
+<p>Three losses in a row put two holes in one group, and a single XOR parity
+can't rebuild two, so a really bursty profile sits around 1.7-2% and more delay
+doesn't help. Big jitter spikes can also delay a frame and its parity together.
+The clean fix, which I didn't have time for, is a second parity per group
+(RAID-6 style P and Q) that recovers two holes at once. It still fits under 2x,
+and I left the budget headroom for exactly that.</p>
+
+<p class="muted" style="margin-top:30px">Standard library only, no networking
+frameworks, and the two processes only ever talk through the relay ports.</p>
+</div>
+</body>
+</html>

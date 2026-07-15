@@ -1,0 +1,1 @@
+{"name": "D_spiky", "loss": 0.04, "delay_min_ms": 15, "delay_max_ms": 70, "spike": {"prob": 0.06, "extra_ms": 90}, "dup": 0.02}

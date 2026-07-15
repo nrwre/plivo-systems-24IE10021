@@ -1,0 +1,16 @@
+# compiled binaries
+/sender
+/receiver
+
+# python cache
+__pycache__/
+
+# harness run artifacts
+playout_log.json
+relay_stats.json
+
+# local sweep/test scripts (scratch)
+sweep.sh
+matrix.sh
+full.sh
+validate.sh
